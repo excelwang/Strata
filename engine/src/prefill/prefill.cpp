@@ -1,3 +1,4 @@
+#include "strata/kernels/dequant_bf16.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include <fstream>
@@ -12854,6 +12855,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const char* fp16_env = std::getenv("STRATA_LM_HC_FP16");
     const bool hc_fp16 = fp16_env && fp16_env[0] == '1' && !fp16_env[1] &&
                          m.xn_f16 && !m.xn16_lo && !gr_unfused() && N == 2048 && D == 8192;
+    // Reuse unpacked Q8_0 weights across chunks of one GDN layer.
+    struct GdnScratch {
+        uint16_t* data = nullptr;
+        ~GdnScratch() { if (data) cudaFree(data); }
+    } scratch;
+    const char* cache_env = std::getenv("STRATA_LM_GDN_Q8_CACHE");
+    if (cache_env && cache_env[0] == '1' && !cache_env[1] &&
+        g.ssm_state_size == 128 && g.ssm_v_heads == 32 && N == 2048) {
+        const auto rc = cudaMalloc(reinterpret_cast<void**>(&scratch.data), 64ull << 20);
+        if (rc == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            scratch.data = nullptr;
+        } else if (rc != cudaSuccess) {
+            err = cudaGetErrorString(rc);
+            return false;
+        }
+    }
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
@@ -12885,6 +12903,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
+            const void* cached_weights[3] = {};
+            auto gdn_project = [&](int slot, const core::WeightRef* w, const uint16_t* x,
+                                   float* y, int64_t rows, const std::string& name, const uint16_t* bf) {
+                // Slot sizes are 32, 16 and 16 MiB at these exact shapes.
+                constexpr int offsets_mib[] = {0, 32, 48};
+                constexpr int outputs[] = {8192, 4096, 2048};
+                constexpr int inputs[] = {2048, 2048, 4096};
+                if (!scratch.data || nc < 2 || !x || !w->native_data || w->native_type != 8 ||
+                    w->ne1 != outputs[slot] || w->ne0 != inputs[slot])
+                    return native_proj(m.gemm, w, x, y, rows, name, err, 0, 0, bf);
+                uint16_t* dst = scratch.data + (size_t(offsets_mib[slot]) << 19);
+                if (cached_weights[slot] != w->native_data) {
+                    strata::kernels::dequant_f16(w->native_type, w->native_data, 0, w->ne1, w->ne0, dst, cs);
+                    cached_weights[slot] = w->native_data;
+                }
+                m.gemm.f16(x, dst, y, rows, w->ne1, w->ne0);
+                return true;
+            };
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
                 core::progress_beat();
@@ -13169,8 +13205,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!gdn_project(0, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), m.mixed_bf)) return false;
+                        if (!gdn_project(1, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), m.mixed_bf)) return false;
                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
                         pt.mark(kPfGdnConv, cs);
@@ -13186,7 +13222,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        if (!gdn_project(2, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), gdn_y_bf16 ? m.y_h : nullptr)) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
