@@ -62,6 +62,15 @@ namespace {
 
 constexpr int HD = 256;           // head_dim
 constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;   // query heads per KV head (12 for Flash-Next); the tiles pad the rows to 16, so G <= 16
+
+// On SM75 with eight query heads per KV head the second half of the
+// m16n8 tile is padding. Each softmax warp owns four whole rows, so
+// skipping warps 2 and 3 preserves the full mask on every shuffle.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr bool kSkipUpperRows = G == 8;
+#else
+constexpr bool kSkipUpperRows = false;
+#endif
 static_assert(G >= 1 && G <= 16, "qsa_prompt_attn: query heads per KV head must be 1..16 (one M16 tile)");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
@@ -419,8 +428,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int c = cb + 2 * tig;
             S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
             S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            if constexpr (!kSkipUpperRows) {
+                S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
+                S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            }
         }
         __syncthreads();
         if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
@@ -432,7 +443,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             if (c0 + CH < n) fetch(c0 + CH);   // the next chunk's rows, in flight while this one finishes
         }
         // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
-        {
+        if (!kSkipUpperRows || t < 64) {
             constexpr int PER = CH / 8;
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
@@ -486,9 +497,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const float w0 = S.vs[cA][vg] * vup, w1 = S.vs[cA + 1][vg] * vup, w2 = S.vs[cB][vg] * vup,
                             w3 = S.vs[cB + 1][vg] * vup;
                 const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
-                const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
+                const float p10 = kSkipUpperRows ? 0.0f : S.s[gid + 8][cA] * w0;
+                const float p11 = kSkipUpperRows ? 0.0f : S.s[gid + 8][cA + 1] * w1;
                 const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
-                const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                const float p12 = kSkipUpperRows ? 0.0f : S.s[gid + 8][cB] * w2;
+                const float p13 = kSkipUpperRows ? 0.0f : S.s[gid + 8][cB + 1] * w3;
                 uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
@@ -525,7 +538,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 }
             }
             }
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            const float a0 = S.alpha[gid], a1 = kSkipUpperRows ? 0.0f : S.alpha[gid + 8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float vdown = vdown_g[j / JPG];
@@ -601,6 +614,7 @@ __device__ __forceinline__ void cp_async_wait1() {
 #endif
 }
 
+template<int flip>
 __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                  const int32_t* __restrict__ ids,
                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
@@ -726,6 +740,32 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         const int8_t* K = &S.kv[st][warp][0][0][0];
         const int8_t* V = &S.kv[st][warp][1][0][0];
         // q.k over this warp's 64 dims, times the cell's K scale for this group
+        if constexpr(kSkipUpperRows && (flip&1)){
+#pragma unroll 1
+          for(int nt=0;nt<CH2/8;nt+=2){
+            float tg[4]={};
+#pragma unroll
+            for(int kk=0;kk<4;kk++){
+              uint32_t k[4];
+#pragma unroll
+              for(int r=0;r<4;r++){
+                int cell=(nt+(r&1))*8+gid;
+                k[r]=i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K+swz(cell,kk*16+2*tig+(r>>1)*8)));
+              }
+              uint32_t hi[2]={qh[kk][0],qh[kk][2]}, lo[2]={ql[kk][0],ql[kk][2]};
+              mma16816(tg,k,hi);
+              mma16816(tg,k,lo);
+            }
+            __syncwarp();
+#pragma unroll
+            for(int r=0;r<2;r++){
+              float* pp=reinterpret_cast<float*>(&S.kv[0][warp][0][0][0])+(nt+r)*128;
+              float sc=S.sc[0][warp][0][(nt+r)*8+gid];
+              pp[2*tig*8+gid]=tg[2*r]*sc;
+              pp[(2*tig+1)*8+gid]=tg[2*r+1]*sc;
+            }
+          }
+        } else {
 #pragma unroll 1
         for (int nt = 0; nt < CH2 / 8; ++nt) {
             float tg[4] = {0.f, 0.f, 0.f, 0.f};
@@ -750,21 +790,42 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             float* pp = reinterpret_cast<float*>(&S.kv[0][warp][0][0][0]) + nt * 128;
             pp[gid * 8 + 2 * tig] = tg[0] * s0;
             pp[gid * 8 + 2 * tig + 1] = tg[1] * s1;
-            pp[(gid + 8) * 8 + 2 * tig] = tg[2] * s0;
-            pp[(gid + 8) * 8 + 2 * tig + 1] = tg[3] * s1;
+            if constexpr (!kSkipUpperRows) {
+                pp[(gid + 8) * 8 + 2 * tig] = tg[2] * s0;
+                pp[(gid + 8) * 8 + 2 * tig + 1] = tg[3] * s1;
+            }
 #endif
+        }
         }
         __syncthreads();
         // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
-        {
+        if (!kSkipUpperRows || t < 64) {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
+            if constexpr(kSkipUpperRows && (flip&4)){
+#if !STRATA_PA_SM80
+              float4 v[4];
+#pragma unroll
+              for (int w=0;w<4;w++) {
+                const float* base=reinterpret_cast<const float*>(&S.kv[0][w][0][0][0]);
+                v[w]=*reinterpret_cast<const float4*>(base+(sub>>1)*128+r*8+(sub&1)*4);
+              }
+#pragma unroll
+              for (int j=0;j<4;j++) {
+                int c=sub*4+j;
+                auto at=[&](int w){return j==0?v[w].x:j==1?v[w].y:j==2?v[w].z:v[w].w;};
+                x[j]=c0+c<n?(((at(0)+at(1))+at(2))+at(3))*qdown:-INFINITY;
+                mx=fmaxf(mx,x[j]);
+              }
+#endif
+            }else{
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int c = sub * 4 + j;
                 x[j] = c0 + c < n ? (((PA2_PART(0, r, c) + PA2_PART(1, r, c)) + PA2_PART(2, r, c)) + PA2_PART(3, r, c)) * qdown
                                   : -INFINITY;
                 mx = fmaxf(mx, x[j]);
+            }
             }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -803,9 +864,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                 const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
                             w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
                 const float p00 = S.p[gid][cA] * w0, p01 = S.p[gid][cA + 1] * w1;
-                const float p10 = S.p[gid + 8][cA] * w0, p11 = S.p[gid + 8][cA + 1] * w1;
+                const float p10 = kSkipUpperRows ? 0.0f : S.p[gid + 8][cA] * w0;
+                const float p11 = kSkipUpperRows ? 0.0f : S.p[gid + 8][cA + 1] * w1;
                 const float p02 = S.p[gid][cB] * w2, p03 = S.p[gid][cB + 1] * w3;
-                const float p12 = S.p[gid + 8][cB] * w2, p13 = S.p[gid + 8][cB + 1] * w3;
+                const float p12 = kSkipUpperRows ? 0.0f : S.p[gid + 8][cB] * w2;
+                const float p13 = kSkipUpperRows ? 0.0f : S.p[gid + 8][cB + 1] * w3;
                 uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
@@ -819,6 +882,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                     f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
                     f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 }
+                if constexpr(kSkipUpperRows && (flip&2)){
+                  uint32_t hi[2]={ah[0],ah[2]},lo[2]={al[0],al[2]};
+#pragma unroll
+                  for(int j=0;j<4;j++){
+                    uint32_t v[4];
+#pragma unroll
+                    for(int r=0;r<4;r++){
+                      int d=j*16+gid+8*(r&1),c=cA+(r>>1)*8;
+                      v[r]=i8x2_to_h2((uint8_t)V[swz(c,d)]|((uint32_t)(uint8_t)V[swz(c+1,d)]<<8));
+                    }
+                    mma16816(tmp[j],v,hi); mma16816(tmp[j],v,lo);
+                  }
+                }else{
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = j * 8 + gid;
@@ -830,14 +906,22 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                     mma16816(tmp[j], ah, b);
                     mma16816(tmp[j], al, b);
                 }
+                }
             }
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            if constexpr(kSkipUpperRows && (flip&2)){
+#pragma unroll
+              for(int j=0;j<4;j++)
+#pragma unroll
+                for(int r=0;r<4;r++)acc[j][r]=fmaf(acc[j][r],S.alpha[2*tig+(r&1)],tmp[j][r]*vdown);
+            }else{
+            const float a0 = S.alpha[gid], a1 = kSkipUpperRows ? 0.0f : S.alpha[gid + 8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 acc[j][0] = fmaf(acc[j][0], a0, tmp[j][0] * vdown);
                 acc[j][1] = fmaf(acc[j][1], a0, tmp[j][1] * vdown);
                 acc[j][2] = fmaf(acc[j][2], a1, tmp[j][2] * vdown);
                 acc[j][3] = fmaf(acc[j][3], a1, tmp[j][3] * vdown);
+            }
             }
         }
         if (more) {
@@ -850,6 +934,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         __syncwarp();
     }
     __syncthreads();
+    if constexpr(kSkipUpperRows && (flip&2)){
+#pragma unroll
+      for(int r=0;r<4;r++){
+        int row=2*tig+(r&1);
+        float l=S.lsum[row],inv=l>0?1.f/l:0.f;
+#pragma unroll
+        for(int j=0;j<4;j++)attn[row*HD+dim0+j*16+gid+(r>>1)*8]=acc[j][r]*inv;
+      }
+    }else{
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
 #pragma unroll
@@ -859,6 +952,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
         if (gid + 8 < G)
             *reinterpret_cast<float2*>(attn + (size_t) (gid + 8) * HD + d) = make_float2(acc[j][2] * i1, acc[j][3] * i1);
     }
+}
 }
 
 #undef PA2_PART
@@ -1155,7 +1249,8 @@ __global__ void __launch_bounds__(HD) decode_attn_merge_gated_q8_kernel(const fl
 
 
 
-bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+template<int flip>
+bool launch_flip(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs this on several)
     static int t75[64] = {};     // 1: Turing (the kernel's single-stage layout, Smem2T), 2: not
@@ -1169,7 +1264,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     }
     const int bytes = (int) (t75[dev] == 1 ? sizeof(Smem2T) : sizeof(Smem2));
     if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_i8_kernel<flip>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -1179,7 +1274,7 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_i8_kernel<<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_i8_kernel<flip><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap);
     }
@@ -1189,6 +1284,18 @@ bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, co
         std::exit(1);
     }
     return true;
+}
+bool launch_i8(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+               const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    static const int mode=[](){auto e=std::getenv("STRATA_T4_FLIP");return e?atoi(e):0;}();
+    static thread_local bool first=true;
+    if(first){fprintf(stderr,"FLIP28 %d G=%d\n",mode,G);first=false;}
+    switch(mode){
+#define FLIP_CASE(n) case n: return launch_flip<n>(q,pools,ids,steps,cap,s,attn,n_q,st)
+      FLIP_CASE(1); FLIP_CASE(2); FLIP_CASE(3); FLIP_CASE(7);
+      default: return launch_flip<0>(q,pools,ids,steps,cap,s,attn,n_q,st);
+#undef FLIP_CASE
+    }
 }
 
 // ---- v3 (int8 KV, opt-in STRATA_PROMPT_ATTN_IMMA=1): v2's block, pipeline and online softmax, with both products on
