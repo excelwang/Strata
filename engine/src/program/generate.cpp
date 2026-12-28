@@ -1,3 +1,4 @@
+#include "promotion_boundary.hpp"
 #include "../prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -20493,6 +20494,10 @@ int main(int argc, char** argv) {
             has_pinned_source,
             !serial_windows || multi_gpu || remote_opt != nullptr,
             ::strata::program::RuntimeConfig::value("STRATA_ADAPT_ZERO_STALL"));
+        const int publish_at = adapt_zero_stall && !adapt_nowait() && adapt_lag() == 1
+            ? strata::program::promotion_boundary(std::getenv("STRATA_T4_PUBLISH_AT")) : 0;
+        if (publish_at)
+            std::fprintf(stderr, "strata: publish pending experts at verify boundary %d\n", publish_at);
         const bool prompt_warm_on =
             !drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0 && !reference_slots &&
             strata::core::async_promo::prompt_warm_env_on(::strata::program::RuntimeConfig::value("STRATA_ADAPT_PROMPT_WARM"));
@@ -34772,7 +34777,12 @@ int main(int argc, char** argv) {
                 const Clock::time_point taw0 = Clock::now();
                 const bool asw_skip = first_window || merged || tier_rests();   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
-                if (adapt_nowait() || (adapt_zero_stall && !ajob)) apply_pending(false);
+                // Keep copying asynchronously. Do not let DMA completion time select
+                // which device computes a routed expert in the intervening windows.
+                if (publish_at && !ajob) {
+                    if (strata::program::publish_this_window(publish_at, !pending.empty(), pending_age))
+                        apply_pending(true);
+                } else if (adapt_nowait() || (adapt_zero_stall && !ajob)) apply_pending(false);
                 else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
                     // 0.1.43 STRATA_ADAPT_OVERLAP: the tables take the swaps now, exactly where the wait would have ended;
                     // the copies still landing are waited for per layer inside the window (AdaptGate)

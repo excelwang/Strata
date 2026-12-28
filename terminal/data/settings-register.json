@@ -98238,6 +98238,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_T4_PUBLISH_AT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20498,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Experimental T4 serial zero-stall mode. Only exact values 2 and 3 select a fixed verification window for pending expert publication. Other values preserve normal scheduling. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_T4_Q8_SPLIT",
    "backends": [
     "cuda-hip"
