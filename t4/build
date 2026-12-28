@@ -1,0 +1,6 @@
+set -eu
+export PATH=/build/cuda/bin:$PATH
+export LD_LIBRARY_PATH=/build/cuda/lib
+cd /src
+cmake -G Ninja -S engine -B /build/t44 -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DCMAKE_CUDA_ARCHITECTURES=75-real -DSTRATA_GEOMETRY=q4_lite
+cmake --build /build/t44 --target strata -j20
