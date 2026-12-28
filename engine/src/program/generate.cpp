@@ -191,6 +191,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/t4_df.hpp"
 #include "strata/spec/ubtree.hpp"
 #include "strata/spec/draft_controller.hpp"
 #include "strata/spec/draft_adapter.hpp"
@@ -32498,6 +32499,9 @@ int main(int argc, char** argv) {
                     }
                 if (!fol_keyed.empty()) fol = &fol_keyed;
             }
+            const char* diag=std::getenv("STRATA_T4_WIDTH");
+            const int width=diag?std::atoi(diag):0;
+            if (diag) std::fprintf(stderr,"F28REQ %d %zu\n",width,fol?fol->size():0);
             const bool dump_on = dump_dir != nullptr && fol == nullptr;
             // a forced replay scores the loop it runs through: the rows whose inputs were the forced text (row 0 and the
             // rows behind accepted drafts) and how many of their own picks were the forced token.  Two loops that
@@ -34227,6 +34231,10 @@ int main(int argc, char** argv) {
                 }
             }
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                const auto replay_at=produced_n;
+                bool controlled=false;
+                int base_width=0;
+                double prob[3]={};
                 int T = 1;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -34336,15 +34344,40 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
+                        static const bool extend_df = [] {
+                            const char* e = std::getenv("STRATA_T4_DF");
+                            return e && std::strcmp(e,"1") == 0;
+                        }();
+                        if (extend_df && req_df2 && req_draft_on && !batch_direct_slot &&
+                            req_sp.greedy && req_sp.temperature <= 0 && !g_deterministic &&
+                            !first_window && !merged && !dfr_lookup && !srv_have_tree &&
+                            !srv_ubtree_req && !o.bw_deep_spec && S_mtp == 4 &&
+                            drafts.size() >= 3 && dprob.size() >= 3 && o.max_context-p >= 4 &&
+                            cap_now()-produced_n >= 4 && o.draft_conf == 0.5) {
+                            const int previous = T;
+                            T = strata::spec::t4_df_extend(dprob.data(), T, 1);
+                            if (df2_trace && T != previous) std::fprintf(df2_trace,"DF28 %d %d\n",previous,T);
+                        }
                     }
                     if (o.bw_deep_spec && req_df2 && req_draft_on && !first_window && !srv_have_tree && srv_bw_avail_k > S_mtp - 1) {
                         const int bw_room = (int) std::min<int64_t>({(int64_t) S, (int64_t) strata::spec::BwDeepSpec::kMaxT, o.max_context - p});
                         T = std::max(T, srv_bw_spec.choose_t(dprob.data(), srv_bw_avail_k, srv_bw_b1_n, srv_bw_b2_n, bw_room, srv_bw_draft_ms));
                     }
+                    base_width=T;
+                    if (diag && req_df2 && req_draft_on && !first_window && !merged &&
+                        !dfr_lookup && !srv_have_tree && !srv_ubtree_req && !o.bw_deep_spec &&
+                        S_mtp==4 && drafts.size()>=3 && dprob.size()>=3 &&
+                        cap_now()-produced_n>=4 && o.max_context-p>=4) {
+                        for (int jj=0;jj<3;++jj) prob[jj]=dprob[jj];
+                        if(fol && width>=1 && width<=4) {
+                            T=width;
+                            controlled=true;
+                        }
+                    }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
+                    if (!controlled && spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
                         // The lookup window may be narrower than the output budget, including after a VRAM retry.
                         span=serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
                         if(span.width) {
@@ -34352,7 +34385,7 @@ int main(int argc, char** argv) {
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
                         }
                     }
-                    if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
+                    if (!controlled && !spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
                         const int k = sfx_propose_once(S_look - 1);
                         sfx_match = sfx_cached_match;
                         if (df2_trace != nullptr) {
@@ -35331,6 +35364,10 @@ int main(int argc, char** argv) {
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
+                    if (diag && !merged)
+                        std::fprintf(stderr,"F28 %lld %d %d %d %d %d %.5f %.5f %.5f %.5f %.5f %.5f\n",
+                            (long long)replay_at,T,a+1,(int)from_sfx,base_width,int(controlled),
+                            prob[0],prob[1],prob[2],msd(tw0,tw1),msd(tw1,tw2),msd(tw2,tw3));
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
