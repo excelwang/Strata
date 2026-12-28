@@ -48681,6 +48681,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LM_JOIN_NORM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12963,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in layer-major Qwen4 prefill experiment. Validated hardware scope is limited to SM75.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LM_PREFETCH",
    "backends": [
     "cuda-hip"

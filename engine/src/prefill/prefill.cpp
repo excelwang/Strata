@@ -12909,6 +12909,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
+                bool normed = false;
                 if (l == 0) {
                     // ---- embeddings, broadcast to the four streams (run_impl's C-4 batched gather, else per token)
                     pt.mark(kPfStart, cs);
@@ -12956,7 +12957,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
-                    gr_write(m.R, acc, m.inj, HC, T, cs);
+                    // Layer-major: the next attention norm can consume the updated
+                    // residual in registers, unless an intervening operation changes R.
+                    static const bool join = [] {
+                        const char* v = std::getenv("STRATA_LM_JOIN_NORM");
+                        return v && v[0] == '1' && !v[1];
+                    }();
+                    if (join && l < LE && !(l == 1 && ple_on) && !gr_unfused() &&
+                        !strata::kernels::cvec().covers(l - 1)) {
+                        const core::LayerView next_view(*m.wt, l);
+                        const auto* wn = need(next_view, "hc_attn_norm.weight", err);
+                        if (!wn) return false;
+                        gr_write_norm_rs(m.R, acc, m.inj, HC, (const float*) wn->data,
+                                         EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                        normed = true;
+                        static thread_local bool reported = false;
+                        if (!reported) std::fprintf(stderr, "LM joined residual+norm layer=%lld rows=%lld\n",
+                                                    (long long) l, (long long) T);
+                        reported = true;
+                    } else {
+                        gr_write(m.R, acc, m.inj, HC, T, cs);
+                    }
                     if (strata::kernels::cvec().covers(l - 1))
                         strata::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -13083,7 +13104,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         return false;
                     }
                 }
-                bool normed = false;
                 for (int half = 0; half < 2; ++half) {
                     // ---- the hyper-connection read of this half (run_impl's)
                     const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
