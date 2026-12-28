@@ -97762,6 +97762,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_T4_HC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5946,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TAIL_SKIP_MAX_CACHED",
    "backends": [
     "cuda-hip"

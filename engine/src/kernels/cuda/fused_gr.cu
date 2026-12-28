@@ -2778,6 +2778,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
 #if STRATA_GR_FAST_SSP_LOCKED
                 ssp[k] = gr_ssp4_locked(r);   // locked FMA order: NVVM must not re-contract or re-fold ssp[k] into the chain across CUDA toolkits; this runs once per thread (Q8_KC / 4 <= THREADS), so = matches the q4 and soa128 down kernels
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750 && !defined(__HIPCC__)
+                // Match the reference Q8 down kernel on T4. The single-row prefetch
+                // otherwise rounds x*x first and changes the RMS normalization.
+                if constexpr (T == 1 && RPW == 1 && N == 2048 && LR == 256 && HC == 4)
+                    ssp[k] = gr_ssp4_locked(r, false);
+                else
+#endif
                 if constexpr (GR_SSP_X_FIRST && T == 2) ssp[k] += gr_ssp4_locked(r, true);
                 else ssp[k] += gr_ssp4_released(r);
 #endif
@@ -5937,8 +5944,33 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
         return (v && std::atoi(v) == 2) ? 2 : 1;
     }();
-    const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
-    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+    // Keep the T4 HC experiment local: global STRATA_TSUM also changes
+    // non-HC projections. Explicit upstream overrides take precedence.
+    bool t4_hc = false;
+#if !defined(__HIPCC__)
+    if constexpr (N == 2048 && LR == 256 && T <= 4) {
+        static const bool enabled = [] {
+            const char* v = std::getenv("STRATA_T4_HC");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (enabled && ts_env < 0 && pfs_env < 0 && up_cols == 0 && down_mode == 0) {
+            static thread_local int cache[64] = {};
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (!cache[dev]) {
+                    int major = 0, minor = 0;
+                    cache[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                 major == 7 && minor == 5 ? 1 : -1;
+                    if (cache[dev] == 1) std::fprintf(stderr, "T4 HC prefetch T=%d\n", T);
+                }
+                t4_hc = cache[dev] == 1;
+            }
+        }
+    }
+#endif
+    const bool ts = (ts_env >= 0) ? (ts_env != 0) : (t4_hc || hc_q8_sm80_fast());
+    const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : (t4_hc || hc_q8_sm80_fast());
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) launch_down_fast_pfs<T>(m, part, ssg, st);
     else if (ts) {
