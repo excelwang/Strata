@@ -12851,6 +12851,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
 #endif
+    const char* fp16_env = std::getenv("STRATA_LM_HC_FP16");
+    const bool hc_fp16 = fp16_env && fp16_env[0] == '1' && !fp16_env[1] &&
+                         m.xn_f16 && !m.xn16_lo && !gr_unfused() && N == 2048 && D == 8192;
     for (size_t sci = 0; sci < supers.size(); ++sci) {
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
@@ -12969,7 +12972,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const auto* wn = need(next_view, "hc_attn_norm.weight", err);
                         if (!wn) return false;
                         gr_write_norm_rs(m.R, acc, m.inj, HC, (const float*) wn->data,
-                                         EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                                         EPS, m.grs, m.xn16, T, cs, m.xn16_lo, 0, hc_fp16);
                         normed = true;
                         static thread_local bool reported = false;
                         if (!reported) std::fprintf(stderr, "LM joined residual+norm layer=%lld rows=%lld\n",
@@ -13126,15 +13129,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // scratch per call site, on the stream it is given.  Omitted, the GEMMs below read it out of order.
                     pt.mark(kPfHc, cs);
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
-                    else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                    else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo, 0, hc_fp16);
                     normed = false;
 #ifdef STRATA_RTX30_CUDA
                     m.gemm.invalidate_x_cache();
 #endif  // STRATA_RTX30_CUDA
-                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
+                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs, hc_fp16)) return false;
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
-                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
+                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs, hc_fp16)) return false;
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
@@ -13373,7 +13376,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     if (wnn) {
                         gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
+                                         m.xn16_lo, 0, hc_fp16);
                         normed = true;
                     } else {
                         gr_write(m.R, m.bo, m.inj, HC, T, cs);
