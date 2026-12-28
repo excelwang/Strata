@@ -11803,6 +11803,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DPAIR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 5251,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DQ_FAST",
    "backends": [
     "cuda-hip"
@@ -14929,6 +14957,34 @@
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_FORK28",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5002,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29534,6 +29590,34 @@
    "status": "rollback",
    "owner": "kernels/cuda",
    "note": "[reviewed] \"bit 0, default on, =0 off\" for 6-column padded IQ4_XS kernel (v0.2.10). [blackwell/RESULTS-NEXT.md:52]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_IMAGE28",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 13104,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48425,6 +48509,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LENS28",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12827,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LFUSE",
    "backends": [
     "cuda",
@@ -48677,6 +48789,34 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] Commit \"STRATA_LM_HIP opt-in\"; no verdict against it. [notes-029-par-a.md:3]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_LM_JOIN_NORM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 13161,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -97762,6 +97902,146 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_T4_BALANCE_GU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 5207,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_CACHE_GDN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12994,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_CACHE_QSA_SHARED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12997,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_CHECK_GDN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 6494,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_CHECK_PROJECTIONS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12996,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_T4_FLIP",
    "backends": [
     "cuda-hip"
@@ -97790,6 +98070,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_T4_GATEV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 5186,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_GDN_PIPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 6488,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_T4_HC",
    "backends": [
     "cuda-hip"
@@ -97804,6 +98140,62 @@
    ],
    "parse": "flag",
    "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_IQ45",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3914,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_MOE_WAVES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 5158,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -97861,6 +98253,90 @@
    "parse": "int",
    "default_state": null,
    "code_default": "2",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 12494,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4932,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_T4_UNPACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 5192,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -100651,6 +101127,34 @@
    "status": "opt-in",
    "owner": "comm",
    "note": "[int-oneeng-fix] architecture-branch switch (0.2.30 arch): off by default (exact form of STRATA_UNIEP_MULTICAST)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UNION28",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4986,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "AIHOST T4 q4_lite profile. See t4/README.md.",
    "retire_after": "",
    "retired_in": ""
   },

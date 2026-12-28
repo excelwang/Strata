@@ -1062,7 +1062,7 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // decoded (kq_lean_expand), so a thread holds 6 (Q4_K) / 10 (Q5_K) raw words across a stage instead of load_unit's 10 / 18.
 // The words kq_lean_expand gives are load_unit's: convert<WT> and so the arithmetic are unchanged.
 template <int T> __host__ __device__ constexpr int kq_lean_words() { return T == T_Q4_K ? 6 : 10; }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void kq_unpack_hdr16(uint4 hdr, int ib, uint32_t& w4, uint32_t& w5) {
     w4 = hdr.x;
     const int sh = (ib & 3) << 3;
@@ -1259,6 +1259,177 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
 #endif
 
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+template<int WT> __device__ __forceinline__ void gate_load(const uint8_t* p,int ib,int uj,uint32_t (&w)[kq_lean_words<WT>()]) {
+    if ((reinterpret_cast<uintptr_t>(p)&15u)==0u) kq_lean_load_al16<WT>(p,ib,uj,w);
+    else kq_lean_load<WT>(p,ib,uj,w);
+}
+#endif
+template<int WT>
+__global__ void __launch_bounds__(512)
+gatevec(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=true, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load gate_load
+#include "moe_fused_iq_body.inc"
+#undef kq_lean_load
+}
+#define STRATA_T4_DIRECT 1
+template<int WT>
+__global__ void __launch_bounds__(512)
+gatedirect(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=true, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load gate_load
+#include "moe_fused_iq_body.inc"
+#undef kq_lean_load
+}
+template<int WT>
+__global__ void __launch_bounds__(512)
+balanced31(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=true, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load gate_load
+#define STRATA_T4_BALANCED 1
+#include "moe_fused_iq_body.inc"
+#undef STRATA_T4_BALANCED
+#undef kq_lean_load
+}
+template<int WT>
+__global__ void __launch_bounds__(512)
+down28(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=false, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load gate_load
+#define STRATA_T4_DOWN 1
+#include "moe_fused_iq_body.inc"
+#undef STRATA_T4_DOWN
+#undef kq_lean_load
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Unified coalesced FP32 down-projection epilogue aliasing wt SMEM (1,152 B/warp <= 2 * WT_BYTES for every WW/NT/F16).
+// Stages 8x32 FP32 into padded stride-36 SMEM (144 B/row, 0 bank conflicts), releasing all 32 acc regs immediately,
+// then performs coalesced float4 (128 B/row full cache line, 100% bit-exact) stores.
+constexpr int kUEpBytes = 1152;
+template <int WW, int NB, bool HAS_SCALE, bool DM16 = false>
+__device__ __forceinline__ void union_ep(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
+                                                        const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
+                                                        float scale, const int* tok, const float* weights,float* dst) {
+    static_assert((kMoeEmbd & 7) == 0, "union_ep requires kMoeEmbd % 8 == 0");
+    const int ep_tid = threadIdx.x;
+    const int ep_lane = ep_tid & 31;
+    const int ep_warp = ep_tid >> 5;
+    const int ep_g = ep_lane >> 2;
+    const int ep_tig = ep_lane & 3;
+    const int ep_wf = ep_warp % WW;
+    const int ep_nb0 = 16 * (ep_warp / WW);
+    const bool ep_on1 = ep_nb0 + 8 < nrows;
+    float* ep32 = reinterpret_cast<float*>(smem_base + ep_warp * kUEpBytes);
+    const int col_base = rbase + 64 * ep_wf;
+    const int c_lane = ep_lane & 7;
+    const int r_off = ep_lane >> 3;
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+        if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int ii = 0; ii < 2; ++ii) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float v = acc[2 * p + ii][n][q];
+                        if constexpr (HAS_SCALE) v *= scale;
+                        ep32[(2 * ep_tig + (q & 1)) * 36 + 16 * ii + 8 * (q >> 1) + ep_g] = v;
+                    }
+                }
+                __syncwarp();
+                const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int lr = r_off + 4 * rh;
+                    const int r = ep_nb0 + 8 * n + lr;
+                    if (r < nrows) {
+                        const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                        if constexpr (DM16) {
+                            const __half2 lo = __floats2half2_rn(v4.x, v4.y);
+                            const __half2 hi = __floats2half2_rn(v4.z, v4.w);
+                            uint2 pk;
+                            pk.x = *reinterpret_cast<const uint32_t*>(&lo);
+                            pk.y = *reinterpret_cast<const uint32_t*>(&hi);
+                            *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(dm) + (size_t) (row0 + r) * kMoeEmbd + col) = pk;
+                        } else {
+
+                            int idx=row0+r;
+                            float w=weights[idx];
+                            if (isnan(w)) *reinterpret_cast<float4*>(dm + (size_t)idx * kMoeEmbd + col)=v4;
+                            else {
+                              float4* ptr=reinterpret_cast<float4*>(dst + (size_t)tok[idx]*kMoeEmbd + col);
+                              float4 a=*ptr;
+                              a.x=__fadd_rn(a.x,__fmaf_rn(w,v4.x,0.f));
+                              a.y=__fadd_rn(a.y,__fmaf_rn(w,v4.y,0.f));
+                              a.z=__fadd_rn(a.z,__fmaf_rn(w,v4.z,0.f));
+                              a.w=__fadd_rn(a.w,__fmaf_rn(w,v4.w,0.f));
+                              *ptr=a;
+                            }
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
+#endif
+template<int WT>
+__global__ void __launch_bounds__(512)
+union28(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm,const float* weights, float* dst) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=false, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load gate_load
+#define STRATA_T4_DOWN 1
+#define STRATA_T4_UNION 1
+#include "moe_fused_iq_body.inc"
+#undef STRATA_T4_UNION
+#undef STRATA_T4_DOWN
+#undef kq_lean_load
+}
+
+thread_local const float* uweight=nullptr;
+thread_local float* udst=nullptr;
+thread_local bool udone=false;
+extern "C" void union_begin(const float* w,float* dst){uweight=w; udst=dst; udone=false;}
+extern "C" bool union_end(){uweight=nullptr; udst=nullptr; return udone;}
+template<bool skip>
+__global__ void scatter4(const float4* __restrict__ dm,const int* tok,const int* off,const int* rows,const float* weights,float4* dst){
+ int u=blockIdx.x, d=threadIdx.x+blockIdx.y*256;
+ int l=off[u], h=off[u+1];
+ if(skip && h-l==1 && !isnan(weights[l]))return;
+ float4 s={};
+ for(int j=l;j<h;j++){
+   float4 v=dm[(size_t)rows[j]*512+d];float w=weights[j];
+   s.x=__fmaf_rn(w,v.x,s.x); s.y=__fmaf_rn(w,v.y,s.y);
+   s.z=__fmaf_rn(w,v.z,s.z); s.w=__fmaf_rn(w,v.w,s.w);
+ }
+ auto p=dst+(size_t)tok[u]*512+d;
+ float4 a=*p;
+ *p=make_float4(__fadd_rn(a.x,s.x),__fadd_rn(a.y,s.y),__fadd_rn(a.z,s.z),__fadd_rn(a.w,s.w));
+}
+extern "C" void union_scatter(bool skip,const float* dm,const int* tok,const int* off,const int* rows,const float* w,int nu,float* dst,cudaStream_t cs){
+ if(!nu)return;
+ dim3 grid(nu,2);
+ if(skip)scatter4<true><<<grid,256,0,cs>>>((const float4*)dm,tok,off,rows,w,(float4*)dst);
+ else scatter4<false><<<grid,256,0,cs>>>((const float4*)dm,tok,off,rows,w,(float4*)dst);
+}
+#undef STRATA_T4_DIRECT
+#endif
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -3733,7 +3904,20 @@ bool d_covered_on(int t, const DevInfo& d) {
 // Turing: whether the pair has set-up kernels here - the canonical Q2_0 pair, or an i-quant gate/up of kT75Formats (t75_set) with an IQ4_NL (t75_set) or Q2_0 down
 // (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0;
 // kKqDownGeo: the Q5_K / Q6_K downs behind a Q4_K / Q5_K gate/up, and the Q6_K down behind a Q6_K gate/up, when STRATA_PF_FUSED_KQD set them up - d.kqd)
+// IQ4_XS already writes code sums for Q4_K. Q5_K consumes the same
+// activation layout. Require both registered WW2 kernels before opting in.
+bool t75_iq45(const DevInfo& d, int gu, int down) {
+    if (!d.t75 || !d.ok || !d.kqd || !kKqDownGeo || GU_ROWS_K != 2048 ||
+        D_ROWS_K != 512 || gu != T_IQ4_XS || down != T_Q5_K ||
+        !(d.t75_set & t75_bit(T_IQ4_XS, true))) return false;
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_T4_IQ45");
+        return e && e[0] == '1' && !e[1];
+    }();
+    return enabled;
+}
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
+    if (t75_iq45(d, gu_type, d_type)) return true;
     if (gu_type == T_Q2_0) return d_type == T_Q2_0;
     if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8) || ((d_type == T_Q5_K || d_type == T_Q6_K) && d.kqd));
     if (gu_type == T_Q6_K) return d.q6k && (d_type == T_Q8_0 || (d_type == T_Q6_K && d.kqd));
@@ -4214,6 +4398,7 @@ bool native_supported(int gu_type, int d_type) {
             const DevInfo& d = dev_info();
             return d.ok && d.kq && d.kqd && (!d.t75 || d.kqd) && d.occ_nt <= 0 && !d.ws;
         }
+        if (gu_type == T_IQ4_XS && d_type == T_Q5_K) return t75_iq45(dev_info(), gu_type, d_type);
         if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
             const DevInfo& d = dev_info();
             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
@@ -4511,6 +4696,7 @@ __attribute__((noinline)) static void hip_launch_w11(unsigned grid, const Batch&
 }
 #endif
 
+extern "C" void lens28_phase(int, long long, cudaStream_t);
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
     g_dm16_used = false;
@@ -4533,7 +4719,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #endif
 #if !defined(__HIPCC__)
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
+    const bool kqd_pair = t75_iq45(d, g.gu_type, g.d_type) || kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
 #else
     constexpr bool kqd_pair = false;
 #endif
@@ -4960,21 +5146,151 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
     if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
-        const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+        // SM75: one persistent wave can strand SMs when many 64-row
+        // entries belong to a previous 128-row tile. Smaller independent
+        // work queues let the device schedule around the skipped entries.
+        // The grid-stride loop still visits each item exactly once.
+        int waves = 1;
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        if (d.t75 && GU_ROWS_K == 2048 && D_ROWS_K == 512 && ww == 2 &&
+            (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) {
+            static const int requested = [] {
+                const char* e = std::getenv("STRATA_T4_MOE_WAVES");
+                if (!e) return 1;
+                for (int v : {2, 4, 8, 16, 64})
+                    if (std::to_string(v) == e) return v;
+                return 1;
+            }();
+            waves = requested;
+            static thread_local bool logged = false;
+            if (waves > 1 && !logged) {
+                std::fprintf(stderr, "SM75 K-quant grid: %d waves, %d SMs, ww=%d\n", waves, d.sms, ww);
+                logged = true;
+            }
+        }
+#endif
+        const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq * waves);
         const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
         const bool kqd_down = kKqDownGeo && d.kqd && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);   // the Q5_K / Q6_K down (STRATA_PF_FUSED_KQD)
         if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8) && !kqd_down) {
             std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
             std::exit(1);
         }
+        if(kqd_down) lens28_phase(g.gu_type==T_Q4_K ? 0 : 1,n,s);
+        auto standard = [&]() {
         if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
         else launch<T_Q5_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+        };
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+        static const int gate_mode = []{
+            const char* v = std::getenv("STRATA_T4_GATEV");
+            return !v ? 0 : std::string(v)=="test" ? 2 : std::string(v)=="1" ? 1 : 0;
+        }();
+        if (gate_mode && d.t75 && ww==2 && GU_ROWS_K==2048 && D_ROWS_K==512 && kqd_down) {
+            const size_t bytes = smem_bytes(g.gu_type,2,2,512,false,true);
+            static const int unpack = []{
+                const char* v = std::getenv("STRATA_T4_UNPACK");
+                return !v ? 0 : std::string(v)=="test" ? 2 : std::string(v)=="1" ? 1 : 0;
+            }();
+            auto vectorized = [&](){
+                if (g.gu_type==T_Q4_K) gatevec<T_Q4_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+                else gatevec<T_Q5_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+            };
+            auto direct = [&](){
+                if (g.gu_type==T_Q4_K) gatedirect<T_Q4_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+                else gatedirect<T_Q5_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+            };
+            auto balanced = [&](){
+                if (g.gu_type==T_Q4_K) balanced31<T_Q4_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+                else balanced31<T_Q5_K><<<k_gu,512,bytes,s>>>(b,g,tb,(const uint8_t*)xa,src,(uint8_t*)ha,nullptr);
+            };
+            auto small=[&](){if(unpack==1 && ([](){const char* p=std::getenv("STRATA_T4_BALANCE_GU");return p && p[0]=='1' && !p[1];})())balanced();else if(unpack==1)direct();else vectorized();};
+            auto reference=[&](){if(unpack==2)direct();else standard();};
+            auto candidate=[&](){if(unpack==2)balanced();else small();};
+            static thread_local int count[2]={};
+            int& idx=count[g.gu_type==T_Q4_K];
+            if ((gate_mode==2 || unpack==2) && idx<128) {
+                auto check=[](cudaError_t e){if(e!=cudaSuccess){std::fprintf(stderr,"GVEC error %s\n",cudaGetErrorString(e));std::abort();}};
+                int lo=0,hi=0;
+                check(cudaMemcpyAsync(&lo,tb.off+b.e0,4,cudaMemcpyDeviceToHost,s));
+                check(cudaMemcpyAsync(&hi,tb.off+b.e1,4,cudaMemcpyDeviceToHost,s));
+                check(cudaStreamSynchronize(s));
+                if(lo<0 || hi<lo) std::abort();
+                auto* ptr=(uint8_t*)ha+size_t(lo)*H_ROW_BYTES;
+                const size_t len=size_t(hi-lo)*H_ROW_BYTES;
+                std::vector<uint8_t> ref(len), got(len);
+                cudaEvent_t t,u;
+                check(cudaEventCreate(&t));check(cudaEventCreate(&u));
+                auto bench=[&](auto fn, auto& buf,int fill){
+                    check(cudaMemsetAsync(ptr,fill,len,s));
+                    fn();
+                    check(cudaMemcpyAsync(buf.data(),ptr,len,cudaMemcpyDeviceToHost,s));
+                    check(cudaEventRecord(t,s));
+                    for(int j=0;j<4;++j) fn();
+                    check(cudaEventRecord(u,s));check(cudaEventSynchronize(u));
+                    float ms;check(cudaEventElapsedTime(&ms,t,u));return ms/4;
+                };
+                float x,y;
+                if(idx%2){y=bench(candidate,got,0x55); x=bench(reference,ref,0xaa);}
+                else{x=bench(reference,ref,0xaa); y=bench(candidate,got,0x55);}
+                check(cudaEventDestroy(t));check(cudaEventDestroy(u));
+                std::fprintf(stderr,"GVEC %d %d %d %.5f %.5f %d\n",g.gu_type,idx++,hi-lo,x,y,int(ref==got));
+                if(ref!=got)std::abort();
+            } else if(gate_mode==1) small(); else standard();
+        } else
+#endif
+        standard();
         dbg_sync(s, "gate/up", b, g.gu_type, g.d_type, n, n_expert, ww, k_gu);
         if constexpr (kKqDownGeo) {
             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
-                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * waves * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
                 const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
-                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
+                lens28_phase(g.d_type==T_Q5_K ? 2 : 3,n,s);
+                if (g.d_type == T_Q5_K) {
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                static const int mode=[](){const char* v=std::getenv("STRATA_DPAIR");return v?atoi(v):0;}();
+                static thread_local int idx=0, step=0;
+                if (mode && d.t75 && !d16 && ww==2 && GU_ROWS_K==2048 && D_ROWS_K==512) {
+                    auto reference=[&](){launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);};
+                    auto candidate=[&](){
+                        const auto bytes=smem_bytes(T_Q5_K,2,host_astages(),512,false,false);
+                        if(uweight && udst && src){
+                        union28<T_Q5_K><<<kk,512,bytes,s>>>(b,g,tb,(const uint8_t*)ha,src,nullptr,dm,uweight,udst);udone=true;
+                        } else down28<T_Q5_K><<<kk,512,bytes,s>>>(b,g,tb,(const uint8_t*)ha,src,nullptr,dm);
+                    };
+                    if(mode==2 && idx<60 && step++%13==0){
+                    auto check=[](cudaError_t e){if(e!=cudaSuccess){std::fprintf(stderr,"DPAIR error %s\n",cudaGetErrorString(e));std::abort();}};
+                int lo=0,hi=0;
+                check(cudaMemcpyAsync(&lo,tb.off+b.e0,4,cudaMemcpyDeviceToHost,s));
+                check(cudaMemcpyAsync(&hi,tb.off+b.e1,4,cudaMemcpyDeviceToHost,s));
+                check(cudaStreamSynchronize(s));
+                if(lo<0 || hi<lo) std::abort(); if(hi==lo){reference();return;}
+                auto* ptr=(uint8_t*)(dm+size_t(lo)*D_ROWS_N);
+                const size_t len=size_t(hi-lo)*D_ROWS_N*sizeof(float);
+                std::vector<uint8_t> ref(len), got(len);
+                cudaEvent_t t,u;
+                check(cudaEventCreate(&t));check(cudaEventCreate(&u));
+                auto bench=[&](auto fn, auto& buf,int fill){
+                    check(cudaMemsetAsync(ptr,fill,len,s));
+                    fn();
+                    check(cudaMemcpyAsync(buf.data(),ptr,len,cudaMemcpyDeviceToHost,s));
+                    check(cudaEventRecord(t,s));
+                    for(int j=0;j<4;++j) fn();
+                    check(cudaEventRecord(u,s));check(cudaEventSynchronize(u));
+                    float ms;check(cudaEventElapsedTime(&ms,t,u));return ms/4;
+                };
+                float x,y;
+                if(idx%2){y=bench(candidate,got,0x55); x=bench(reference,ref,0xaa);}
+                else{x=bench(reference,ref,0xaa); y=bench(candidate,got,0x55);}
+                check(cudaEventDestroy(t));check(cudaEventDestroy(u));
+                std::fprintf(stderr,"DPAIR %d %d %d %.5f %.5f %d\n",g.d_type,idx++,hi-lo,x,y,int(ref==got));
+                if(ref!=got)std::abort();
+
+                    } else if(mode==1) candidate(); else reference();
+                } else
+#endif
+                {launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);}
+                }
                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
                 if (d16) g_dm16_used = true;
                 dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, kk);
@@ -5056,6 +5372,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     } else {
         bool kq_done = false;
         if constexpr (kKqDownGeo) {
+            if (t75_iq45(d, g.gu_type, g.d_type)) {
+                const unsigned grid = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd5);
+                static thread_local bool logged = false;
+                if (!logged) std::fprintf(stderr, "SM75 IQ4_XS/Q5_K ww=%d\n", ww);
+                logged = true;
+                launch<T_Q5_K, false>(ww, grid, b, g, tb, ha, src, nullptr, dm, s);
+                kq_done = true;
+            } else
             if (g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
                 const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
                 const bool d16 = g_dm16_want && d.dm16_q4k;

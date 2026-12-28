@@ -9,7 +9,11 @@
     static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q2_K || WT == T_Q3_K || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
     constexpr bool SWT = sw_inst(WT, GU, WW, NT, F16) && ASTAGES_DEV == ASTAGES;   // weight staging (see sw_on)
     // (A1b) the K-quant gate/up's lean loads (kq_lean_load); a staged K-quant DOWN (Q5_K / Q6_K, K = 512) gathers the same lean words from its slot's windows (sw_q5 / sw_q6)
+#ifdef STRATA_T4_DOWN
+    constexpr bool KLEAN = WT == T_Q5_K || (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K)) || (WT == T_Q2_K || WT == T_Q3_K);
+#else
     constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K)) || (WT == T_Q2_K || WT == T_Q3_K);
+#endif
     constexpr int RAW = KLEAN ? kq_lean_words<WT>() : raw_words(WT) > 5 ? raw_words(WT) : 5;   // the raw words of a sub-block: 5, Q5_0's 6
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
@@ -302,7 +306,15 @@
 #else
         auto load_act = [&](int s) {
             uint8_t* st = stages + (s % AST) * ACT_STAGE;
+#ifdef STRATA_T4_BALANCED
+            // First 256 threads unpack weights. Let the other half load two
+            // segments each, leaving 128 segments for the first four warps.
+            static_assert(NT == 512 && TR == 128);
+            const int first = tid < 256 ? (tid < 128 ? 512 + tid : 640) : tid - 256;
+            for (int c = first; c < TR * 5; c += (tid < 256 ? 640 : (c < 256 ? 256 : 640))) {
+#else
             for (int c = tid; c < TR * 5; c += NT) {
+#endif
                 const int r = c / 5, q = c % 5;
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
@@ -325,7 +337,17 @@
                 ws[buf * WS_FLOATS + ur * 4 + part] = half_at(raw[8]) * (float)(int8_t)(raw[8] >> 16);
                 return;
             }
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (defined(STRATA_T4_DIRECT) && __CUDA_ARCH__ == 750))
+#if defined(STRATA_T4_DIRECT) && __CUDA_ARCH__ == 750
+#ifdef STRATA_T4_DOWN
+            if constexpr (KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#else
+            if constexpr (GU && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#endif
+#else
             if constexpr (scheduled && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#endif
                 // Each lane owns 16 adjacent bytes. Write both nibbles locally.
                 // The two lanes still publish the original pair of scale/minimum records.
                 const uint32_t h = raw[5], ib = h >> 24;
@@ -755,10 +777,18 @@
             }
         }
 #endif
+#ifdef STRATA_T4_UNION
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        constexpr bool COALESCED_EP = !GU;
+#else
+        constexpr bool COALESCED_EP = false;
+#endif
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         constexpr bool COALESCED_EP = !GU && !(WW == 2 && !SWT && has_min(WT));
 #else
         constexpr bool COALESCED_EP = false;
+#endif
 #endif
         if constexpr (COALESCED_EP) __syncthreads();
         if (on0) {
@@ -844,11 +874,20 @@
                 }
             }
         } else if constexpr (COALESCED_EP) {
+#ifdef STRATA_T4_UNION
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            static_assert((size_t) (NT / 32) * kUEpBytes <= (size_t) 2 * WT_BYTES,
+                          "down epilogue warp staging must fit inside wt double-buffer");
+            const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
+            union_ep<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale,src,weights,dst);
+#endif
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
                           "down epilogue warp staging must fit inside wt double-buffer");
             const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
             down_epilogue_coalesced<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale);
+#endif
 #endif
         } else {
 #pragma unroll

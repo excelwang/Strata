@@ -1,3 +1,4 @@
+#include <vector>
 #include "../backends/cuda/native_bf16.cuh"
 #include "../backends/cuda/schedule_scope.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -6107,6 +6108,160 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 }
 // The recurrence dispatch, shared by the two entry points below so the state-only form cannot drift from the full
 // one.  `with_out` false runs exactly the same kernels minus the output normalization (the CUDA-only KVA path).
+__global__ void __launch_bounds__(CB * RG) pipe3(float* __restrict__ state, const float* __restrict__ h,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
+    __shared__ float sk[S], sq[S], red[RG][CB], answer[RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T > 0) fetch(0);
+    for (int64_t t = 0; t < T; ++t) {
+        float cq[LPT], ck[LPT];
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { cq[u] = nq[u]; ck[u] = nk[u]; }
+        const float cv = nv, cg = ng, cbt = nb;
+        // Last iteration's output barrier already protects sq and sk.
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { sq[tid + u * NT] = cq[u]; sk[tid + u * NT] = ck[u]; }
+        __syncthreads();
+        if (t + 1 < T) fetch(t + 1);
+        const float g = __expf(cg);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][c] = kv;
+        __syncthreads();
+        const float kv_col = red[0][c] + red[1][c] + red[2][c] + red[3][c];
+        const float delta = (cv - g * kv_col) * cbt;
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        // The first barrier of the next iteration precedes the next answer store.
+        answer[rg][c] = o;
+        __syncthreads();
+        if (rg == 0) oc_out[t * HV * S + head * S + col] = (answer[0][c] + answer[1][c] + answer[2][c] + answer[3][c]) * rsqrtf((float) S);
+    }
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+extern "C" void raw28(float *state, const float *h, const float *gate,const float *beta,float *y,int64_t T, cudaStream_t cs,bool fast){
+    if(fast) pipe3<<<HV*NCB,dim3(CB,RG),0,cs>>>(state,h,gate,beta,y,T);
+    else gdn_rec_cols_pipe_kernel<<<HV*NCB,dim3(CB,RG),0,cs>>>(state,h,gate,beta,y,T);
+    check("raw28");
+}
+extern "C" void norm28(const float* z,const float* gamma,float eps,float* y,uint16_t* y16,int64_t T,cudaStream_t cs){
+    if(gdn_norm_warp_ok())
+        gdn_out_norm_warp4_kernel<<<dim3((unsigned)T,HV/4),S,0,cs>>>(z,gamma,eps,y,y16,HV*S);
+    else gdn_out_norm_kernel<<<dim3((unsigned)T,HV),S,0,cs>>>(z,gamma,eps,y,y16,HV*S);
+    check("norm28");
+}
+__global__ void __launch_bounds__(CB * RG) ring34(float* __restrict__ state, const float* __restrict__ h,
+                                                                      const float* __restrict__ gate,
+                                                                      const float* __restrict__ beta,
+                                                                      float* __restrict__ oc_out, int64_t T) {
+    constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
+    __shared__ float sk[4][S], sq[2][S], red[2][RG][CB], answer[2][RG][CB];
+    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
+    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
+    const int qh = head % HK;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
+    const size_t rs = (size_t) HV * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
+    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
+    auto fetch = [&](int64_t t) {
+        const float* ht = h + t * C;
+#pragma unroll
+        for (int u = 0; u < LPT; ++u) { nq[u] = ht[qh * S + tid + u * NT]; nk[u] = ht[HK * S + qh * S + tid + u * NT]; }
+        nv = ht[2 * HK * S + head * S + col];
+        ng = gate[t * HV + head];
+        nb = beta[t * HV + head];
+    };
+    if (T<=0) return;
+    fetch(0);
+    sk[0][tid]=nk[0];
+    __syncthreads();
+    float kv=0, o=0;
+#pragma unroll
+    for(int r=0;r<RPG;r++)kv=fmaf(s[r],sk[0][rg*RPG+r],kv);
+    float cv=nv,cg=ng,cbt=nb,cq=nq[0];
+    if(T>1)fetch(1);
+    for(int t=0;t<T;t++){
+        const int b=t&1;
+        red[b][rg][c]=kv;
+        answer[b][rg][c]=o;
+        sq[b][tid]=cq;
+        sk[(t+1)&3][tid]=nk[0];
+        const float v=cv, g=__expf(cg), bt=cbt;
+        cv=nv;cg=ng;cbt=nb;cq=nq[0];
+        __syncthreads();
+        if(t+2<T)fetch(t+2);
+        if(t && rg==0)oc_out[(t-1)*HV*S+head*S+col]=(answer[b][0][c]+answer[b][1][c]+answer[b][2][c]+answer[b][3][c])*rsqrtf((float)S);
+        const float delta=(v-g*(red[b][0][c]+red[b][1][c]+red[b][2][c]+red[b][3][c]))*bt;
+        kv=0; o=0;
+#pragma unroll
+        for(int r=0;r<RPG;r++){
+            int row=rg*RPG+r;
+            s[r]=fmaf(g,s[r],sk[t&3][row]*delta);
+            o=fmaf(s[r],sq[b][row],o);
+            kv=fmaf(s[r],sk[(t+1)&3][row],kv);
+        }
+    }
+    answer[T&1][rg][c]=o;
+    __syncthreads();
+    if(rg==0)oc_out[(T-1)*HV*S+head*S+col]=(answer[T&1][0][c]+answer[T&1][1][c]+answer[T&1][2][c]+answer[T&1][3][c])*rsqrtf((float)S);
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+}
+__global__ void __launch_bounds__(S) gdn_out_norm_warp4_swap(const float* __restrict__ z, const float* __restrict__ gamma,
+                                                               float eps, const float* __restrict__ y,
+                                                               uint16_t* __restrict__ y16, int64_t ld16) {
+    static_assert(S == 128 && (HV % 4) == 0, "gdn_out_norm_warp4_swap: S=128 and HV%4==0");
+    const int64_t t = blockIdx.y;
+    const int head = (int) blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const size_t base = (size_t) t * HV * S + (size_t) head * S + lane;
+    const float o0 = y[base];
+    const float o1 = y[base + 32];
+    const float o2 = y[base + 64];
+    const float o3 = y[base + 96];
+    const float z0 = z[base];
+    const float z1 = z[base + 32];
+    const float z2 = z[base + 64];
+    const float z3 = z[base + 96];
+    const float sp0 = warp_sum(o0 * o0);
+    const float sp1 = warp_sum(o1 * o1);
+    const float sp2 = warp_sum(o2 * o2);
+    const float sp3 = warp_sum(o3 * o3);
+    const float ss = sp0 + sp1 + sp2 + sp3;
+    const float rn = rsqrtf(ss / (float) S + eps);
+    const size_t o16 = (size_t) t * ld16 + (size_t) head * S + lane;
+    y16[o16]      = hf(o0 * rn * gamma[lane]      * sigm(z0));
+    y16[o16 + 32] = hf(o1 * rn * gamma[lane + 32] * sigm(z1));
+    y16[o16 + 64] = hf(o2 * rn * gamma[lane + 64] * sigm(z2));
+    y16[o16 + 96] = hf(o3 * rn * gamma[lane + 96] * sigm(z3));
+}
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                                 void* stream, int64_t ld16, bool with_out) {
@@ -6329,6 +6484,45 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    static int audit37=0;
+    if(S==128 && HV==32 && HK==16 && C==8192 && ([](){const char* p=std::getenv("STRATA_T4_GDN_PIPE");return p && p[0]=='1' && !p[1];})() && T>1 && T<=1024 && (ld16<=0 || ld16==HV*S)){
+        auto cs=(cudaStream_t)stream;
+        auto fast=[&](){
+            ring34<<<HV*NCB,dim3(CB,RG),0,cs>>>(state,h,gate,beta,y,T);
+            gdn_out_norm_warp4_swap<<<dim3(HV/4,(unsigned)T),128,0,cs>>>(z,gamma,eps,y,y16,HV*S);
+        };
+        if(audit37<144 && ([](){const char* p=std::getenv("STRATA_T4_CHECK_GDN");return p && p[0]=='1' && !p[1];})()){
+            auto ck=[](cudaError_t rc){if(rc!=cudaSuccess){fprintf(stderr,"REC37 error %s\n",cudaGetErrorString(rc));std::abort();}};
+            size_t d=S*S*HV,n=T*S*HV;
+            float *p=nullptr;ck(cudaMalloc(&p,4*(2*d+n)+2*n));
+            auto cp=[&](void*a,const void*b,size_t bytes){ck(cudaMemcpyAsync(a,b,bytes,cudaMemcpyDeviceToDevice,cs));};
+            cp(p,state,4*d);
+            cudaEvent_t a,b;ck(cudaEventCreate(&a));ck(cudaEventCreate(&b));
+            auto measure=[&](bool alt){
+                cp(state,p,4*d);
+                ck(cudaMemsetAsync(y,alt?0x55:0xaa,n*4,cs));
+                ck(cudaMemsetAsync(y16,alt?0x55:0xaa,n*2,cs));
+                ck(cudaEventRecord(a,cs));
+                if(alt)fast();
+                else gdn_recurrence_impl(0,state,h,gate,beta,z,gamma,eps,y,y16,T,stream,ld16,true);
+                ck(cudaEventRecord(b,cs));ck(cudaEventSynchronize(b));float ms;ck(cudaEventElapsedTime(&ms,a,b));return ms;
+            };
+            bool rev=audit37%2;
+            float f=measure(rev);
+            cp(p+d,state,4*d);cp(p+2*d,y,4*n);cp(p+2*d+n,y16,2*n);
+            float l=measure(!rev);
+            auto eq=[&](void*u,void*v,size_t bytes){
+                std::vector<unsigned char> x(bytes),w(bytes);
+                ck(cudaMemcpyAsync(x.data(),u,bytes,cudaMemcpyDeviceToHost,cs));
+                ck(cudaMemcpyAsync(w.data(),v,bytes,cudaMemcpyDeviceToHost,cs));ck(cudaStreamSynchronize(cs));return x==w;
+            };
+            bool ok1=eq(p+d,state,4*d),ok2=eq(p+2*d,y,4*n),ok3=eq(p+2*d+n,y16,2*n);
+            fprintf(stderr,"REC37 %d %lld %.6f %.6f %d %d %d\n",audit37++,(long long)T,rev?l:f,rev?f:l,ok1,ok2,ok3);
+            if(!(ok1&&ok2&&ok3))std::abort();
+            ck(cudaEventDestroy(a));ck(cudaEventDestroy(b));ck(cudaFree(p));
+        }else fast();
+        check("ring37");return;
+    }
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
 }
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
