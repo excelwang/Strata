@@ -1848,7 +1848,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
 // reduction; STRATA_B6_MMVQ_ROWS has no Q8_0 kernel, b6_launch declines it first).  Device code for sm_70, sm_75, and
 // sm_86 (q4_lite) only (an empty kernel elsewhere, never launched).
 // PAIR: blocks n_out / 2.. compute the same rows of w2 into y2, as native_mmvq_pair's kernel.
-template<typename F, int NCOLS, int NIT, bool PAIR = false>
+template<typename F, int NCOLS, int NIT, bool PAIR = false, bool SPLIT_REDUCE = false, int ROWS = 2>
 __launch_bounds__(WARPS * WARP, 4)
 __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q81Block* __restrict__ x, float* __restrict__ y_,
                               int n_in, int n_out, const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
@@ -1862,7 +1862,7 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 700 && __CUDA_ARCH__ != 750 && !(STRATA_Q8_V70_86 && __CUDA_ARCH__ == 860)
     (void) w_; (void) x; (void) y_; (void) n_in; (void) n_out; (void) w2; (void) y2;
 #else
-    constexpr int ROWS = 2;
+    static_assert(ROWS == 1 || ROWS == 2 || ROWS == 4);
     const typename F::Block* w = w_;
     float* y = y_;
     int bxi = int(blockIdx.x);
@@ -1888,6 +1888,28 @@ __global__ void q8_v70_kernel(const typename F::Block* __restrict__ w_, const Q8
         for (int i = 0; i < ROWS; ++i)
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv[it][i], x + std::size_t(j) * x_stride + kby, kqs);
+    }
+    if constexpr (SPLIT_REDUCE) {
+        // Each warp finishes one output at a time. Preserve the original
+        // warp 0 + 1 + 2 + 3 order, shuffle tree and output lane.
+        __shared__ float sums[WARPS][NCOLS * ROWS][WARP];
+#pragma unroll
+        for (int k = 0; k < NCOLS * ROWS; ++k)
+            sums[threadIdx.y][k][threadIdx.x] = tmp[k / ROWS][k % ROWS];
+        __syncthreads();
+#pragma unroll
+        for (int base = 0; base < NCOLS * ROWS; base += WARPS) {
+            const int k = base + threadIdx.y;
+            if (k < NCOLS * ROWS) {
+                float sum = sums[0][k][threadIdx.x];
+#pragma unroll
+                for (int l = 1; l < WARPS; ++l) sum += sums[l][k][threadIdx.x];
+                sum = warp_sum(sum);
+                if (threadIdx.x == k % ROWS)
+                    y[std::size_t(k / ROWS) * n_out + row0 + k % ROWS] = sum;
+            }
+        }
+        return;
     }
     __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
     if (threadIdx.y > 0) {
@@ -1951,6 +1973,50 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
         const int nit = n_in / 1024;
         if (nit < 2 || nit > 8 || !q8_v70_on()) return false;
         const dim3 threads(WARP, WARPS), blocks(unsigned(n_out / 2));
+        static const int rows28 = [] {
+            const char* p = std::getenv("STRATA_T4_ROWS28");
+            return p ? std::atoi(p) : 2;
+        }();
+        if (rows28 == 1 && nit == 2 && n_out % 1 == 0) {
+            q8_v70_kernel<F, NCOLS, 2, false, false, 1><<<n_out / 1, threads, 0, s>>>(w,x,y,n_in,n_out);
+            return true;
+        }
+        if (rows28 == 1 && nit == 4 && n_out % 1 == 0) {
+            q8_v70_kernel<F, NCOLS, 4, false, false, 1><<<n_out / 1, threads, 0, s>>>(w,x,y,n_in,n_out);
+            return true;
+        }
+        if (rows28 == 4 && nit == 2 && n_out % 4 == 0) {
+            q8_v70_kernel<F, NCOLS, 2, false, false, 4><<<n_out / 4, threads, 0, s>>>(w,x,y,n_in,n_out);
+            return true;
+        }
+        if (rows28 == 4 && nit == 4 && n_out % 4 == 0) {
+            q8_v70_kernel<F, NCOLS, 4, false, false, 4><<<n_out / 4, threads, 0, s>>>(w,x,y,n_in,n_out);
+            return true;
+        }
+        static const bool split = [] {
+            const char* v = std::getenv("STRATA_T4_Q8_SPLIT");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (split && (nit == 2 || nit == 4)) {
+            int dev = 0;
+            static thread_local int sm75[16] = {};
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+                if (!sm75[dev]) {
+                    int major = 0, minor = 0;
+                    sm75[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                                 major == 7 && minor == 5 ? 1 : -1;
+                }
+                if (sm75[dev] == 1) {
+                    static thread_local bool logged = false;
+                    if (!logged) std::fprintf(stderr, "T4 split reduction cols=%d input=%d\n", NCOLS, n_in);
+                    logged = true;
+                    if (nit == 2) q8_v70_kernel<F, NCOLS, 2, false, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+                    else q8_v70_kernel<F, NCOLS, 4, false, true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+                    return true;
+                }
+            }
+        }
         switch (nit) {
         case 2: q8_v70_kernel<F, NCOLS, 2><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
         case 3: q8_v70_kernel<F, NCOLS, 3><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
