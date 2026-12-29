@@ -10887,7 +10887,19 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // the device tables of one layer, in int32s: row_tok (rows) | bounds (2 E) | u_tok (rows) | u_off (rows + E) |
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
-int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_FUSED_GEO_N_EMBD)
+extern "C" void sm75_route_begin(const float*, float*);
+extern "C" bool sm75_route_end();
+extern "C" void sm75_route_scatter(bool, const float*, const int*, const int*, const int*, const float*, int, float*, cudaStream_t);
+#endif
+bool route_write_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_SM75_ROUTE_WRITE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return enabled;
+}
+int64_t lm_table_ints(int64_t rows, int64_t G) { return (route_write_enabled() ? 6 : 5) * rows + 3 * lm_entries_max(rows, G); }
 uint64_t lm_dev_bytes_calc(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz, bool q4s = false) {
     const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0) +
                          (q4s ? (uint64_t) N * 4 : 0);
@@ -12465,6 +12477,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         at += rows;
         float* u_w = (float*) (th + at);
         at += rows;
+        const bool route_write = route_write_enabled() && N == 2048 && fz_l && mmq_dt == 13;
+        float* route_w = (float*)(th + at);
+        if (route_write) at += rows;
         if (at > (int64_t) lb.tab_n || at > (int64_t) lb.tab_host_n) { err = "prefill (layer-major): the tables overflow"; return false; }
         int64_t u_used = 0, uo_used = 0;
         // per group, the tokens in order of first appearance and each token's rows in row order (counting, O(rows));
@@ -12491,6 +12506,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 const int32_t p = fillp[(size_t) slot[(size_t) row_tok[gp.r0 + r]]]++;
                 u_rows[gp.r0 + p] = r;
                 u_w[gp.r0 + p] = row_w[(size_t) (gp.r0 + r)];
+                // Only single-contributor tokens are safe to write directly in this group.
+                if (route_write) {
+                    const int v = slot[(size_t)row_tok[gp.r0 + r]];
+                    route_w[gp.r0 + r] = uo[v + 1] - uo[v] == 1 ? u_w[gp.r0 + p] : std::numeric_limits<float>::quiet_NaN();
+                }
             }
             for (int64_t i = 0; i < nu; ++i) slot[(size_t) ut[i]] = -1;
             gp.nu = nu;
@@ -12729,7 +12749,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                else {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                    if (route_write) sm75_route_begin(d_u_w + rows + gp.r0, lb.acc);
+#endif
+                    fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
+                }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                const bool skip_single = route_write && !lm_fp4 && !lm_fp8 && sm75_route_end();
+#endif
                 fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // the group's staged blobs are read: one event releases their slots
                     const int rel = fz_rel[fz_nrel - 1];
@@ -12740,6 +12768,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fz_nrel = 0;
                 fz_wait = -1;
                 pt.mark(kPfCombine, cs);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                if (skip_single)
+                    sm75_route_scatter(true, m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                else
+#endif
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
                 ++lm_groups;
                 ++lm_groups_fz;

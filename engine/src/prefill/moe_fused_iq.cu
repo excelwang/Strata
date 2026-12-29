@@ -1279,6 +1279,122 @@ q5_direct_down(const Batch b, const NativeGeom geo, const Tables tb, const uint8
 #undef kq_lean_load
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+// Unified coalesced FP32 down-projection epilogue aliasing wt SMEM (1,152 B/warp <= 2 * WT_BYTES for every WW/NT/F16).
+// Stages 8x32 FP32 into padded stride-36 SMEM (144 B/row, 0 bank conflicts), releasing all 32 acc regs immediately,
+// then performs coalesced float4 (128 B/row full cache line, 100% bit-exact) stores.
+constexpr int kUEpBytes = 1152;
+template <int WW, int NB, bool HAS_SCALE, bool DM16 = false>
+__device__ __forceinline__ void union_ep(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
+                                                        const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
+                                                        float scale, const int* tok, const float* weights,float* dst) {
+    static_assert((kMoeEmbd & 7) == 0, "union_ep requires kMoeEmbd % 8 == 0");
+    const int ep_tid = threadIdx.x;
+    const int ep_lane = ep_tid & 31;
+    const int ep_warp = ep_tid >> 5;
+    const int ep_g = ep_lane >> 2;
+    const int ep_tig = ep_lane & 3;
+    const int ep_wf = ep_warp % WW;
+    const int ep_nb0 = 16 * (ep_warp / WW);
+    const bool ep_on1 = ep_nb0 + 8 < nrows;
+    float* ep32 = reinterpret_cast<float*>(smem_base + ep_warp * kUEpBytes);
+    const int col_base = rbase + 64 * ep_wf;
+    const int c_lane = ep_lane & 7;
+    const int r_off = ep_lane >> 3;
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+        if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int ii = 0; ii < 2; ++ii) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float v = acc[2 * p + ii][n][q];
+                        if constexpr (HAS_SCALE) v *= scale;
+                        ep32[(2 * ep_tig + (q & 1)) * 36 + 16 * ii + 8 * (q >> 1) + ep_g] = v;
+                    }
+                }
+                __syncwarp();
+                const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int lr = r_off + 4 * rh;
+                    const int r = ep_nb0 + 8 * n + lr;
+                    if (r < nrows) {
+                        const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                        if constexpr (DM16) {
+                            const __half2 lo = __floats2half2_rn(v4.x, v4.y);
+                            const __half2 hi = __floats2half2_rn(v4.z, v4.w);
+                            uint2 pk;
+                            pk.x = *reinterpret_cast<const uint32_t*>(&lo);
+                            pk.y = *reinterpret_cast<const uint32_t*>(&hi);
+                            *reinterpret_cast<uint2*>(reinterpret_cast<uint16_t*>(dm) + (size_t) (row0 + r) * kMoeEmbd + col) = pk;
+                        } else {
+
+                            int idx=row0+r;
+                            float w=weights[idx];
+                            if (isnan(w)) *reinterpret_cast<float4*>(dm + (size_t)idx * kMoeEmbd + col)=v4;
+                            else {
+                              float4* ptr=reinterpret_cast<float4*>(dst + (size_t)tok[idx]*kMoeEmbd + col);
+                              float4 a=*ptr;
+                              a.x=__fadd_rn(a.x,__fmaf_rn(w,v4.x,0.f));
+                              a.y=__fadd_rn(a.y,__fmaf_rn(w,v4.y,0.f));
+                              a.z=__fadd_rn(a.z,__fmaf_rn(w,v4.z,0.f));
+                              a.w=__fadd_rn(a.w,__fmaf_rn(w,v4.w,0.f));
+                              *ptr=a;
+                            }
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
+#endif
+template<int WT>
+__global__ void __launch_bounds__(512)
+q5_route_down(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm,const float* weights, float* dst) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=false, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load load_q5_aligned
+#define STRATA_T4_DOWN 1
+#define STRATA_T4_UNION 1
+#include "moe_fused_iq_body.inc"
+#undef STRATA_T4_UNION
+#undef STRATA_T4_DOWN
+#undef kq_lean_load
+}
+
+thread_local const float* uweight=nullptr;
+thread_local float* udst=nullptr;
+thread_local bool udone=false;
+extern "C" void sm75_route_begin(const float* w,float* dst){uweight=w; udst=dst; udone=false;}
+extern "C" bool sm75_route_end(){uweight=nullptr; udst=nullptr; return udone;}
+template<bool skip>
+__global__ void scatter4(const float4* __restrict__ dm,const int* tok,const int* off,const int* rows,const float* weights,float4* dst){
+ int u=blockIdx.x, d=threadIdx.x+blockIdx.y*256;
+ int l=off[u], h=off[u+1];
+ if(skip && h-l==1 && !isnan(weights[l]))return;
+ float4 s={};
+ for(int j=l;j<h;j++){
+   float4 v=dm[(size_t)rows[j]*512+d];float w=weights[j];
+   s.x=__fmaf_rn(w,v.x,s.x); s.y=__fmaf_rn(w,v.y,s.y);
+   s.z=__fmaf_rn(w,v.z,s.z); s.w=__fmaf_rn(w,v.w,s.w);
+ }
+ auto p=dst+(size_t)tok[u]*512+d;
+ float4 a=*p;
+ *p=make_float4(__fadd_rn(a.x,s.x),__fadd_rn(a.y,s.y),__fadd_rn(a.z,s.z),__fadd_rn(a.w,s.w));
+}
+extern "C" void sm75_route_scatter(bool skip,const float* dm,const int* tok,const int* off,const int* rows,const float* w,int nu,float* dst,cudaStream_t cs){
+ if(!nu)return;
+ dim3 grid(nu,2);
+ if(skip)scatter4<true><<<grid,256,0,cs>>>((const float4*)dm,tok,off,rows,w,(float4*)dst);
+ else scatter4<false><<<grid,256,0,cs>>>((const float4*)dm,tok,off,rows,w,(float4*)dst);
+}
 #endif
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
@@ -5003,7 +5119,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if (direct && g.d_type == T_Q5_K && d.t75 && !d16 && ww == 2 &&
                     GU_ROWS_K == 2048 && D_ROWS_K == 512) {
                     const auto bytes = smem_bytes(T_Q5_K, 2, host_astages(), 512, false, false);
-                    q5_direct_down<T_Q5_K><<<kk, 512, bytes, s>>>(b, g, tb, (const uint8_t*)ha, src, nullptr, dm);
+                    if (uweight && udst && src) {
+                        q5_route_down<T_Q5_K><<<kk, 512, bytes, s>>>(b, g, tb, (const uint8_t*)ha, src, nullptr, dm, uweight, udst);
+                        udone = true;
+                    } else q5_direct_down<T_Q5_K><<<kk, 512, bytes, s>>>(b, g, tb, (const uint8_t*)ha, src, nullptr, dm);
                 } else
 #endif
                 if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);

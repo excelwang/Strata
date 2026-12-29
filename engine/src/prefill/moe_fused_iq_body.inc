@@ -769,10 +769,18 @@
             }
         }
 #endif
+#ifdef STRATA_T4_UNION
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        constexpr bool COALESCED_EP = !GU;
+#else
+        constexpr bool COALESCED_EP = false;
+#endif
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         constexpr bool COALESCED_EP = !GU && !(WW == 2 && !SWT && has_min(WT));
 #else
         constexpr bool COALESCED_EP = false;
+#endif
 #endif
         if constexpr (COALESCED_EP) __syncthreads();
         if (on0) {
@@ -858,11 +866,20 @@
                 }
             }
         } else if constexpr (COALESCED_EP) {
+#ifdef STRATA_T4_UNION
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            static_assert((size_t) (NT / 32) * kUEpBytes <= (size_t) 2 * WT_BYTES,
+                          "down epilogue warp staging must fit inside wt double-buffer");
+            const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
+            union_ep<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale,src,weights,dst);
+#endif
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
                           "down epilogue warp staging must fit inside wt double-buffer");
             const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
             down_epilogue_coalesced<WW, 2, WT == T_NVFP4, DM16>(smem, dm, acc, row0, nrows, rbase, scale);
+#endif
 #endif
         } else {
 #pragma unroll
