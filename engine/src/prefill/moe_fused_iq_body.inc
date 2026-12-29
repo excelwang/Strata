@@ -9,7 +9,11 @@
     static_assert(!(TWO_PASS && (has_min(WT) || WT == T_Q2_K || WT == T_Q3_K || WT == T_Q8_0 || WT == T_Q6_K || is_tq(WT))), "the NT = 256 kernels have no K-quant / Q5_1 / Q8_0 / Q6_K / trellis form");
     constexpr bool SWT = sw_inst(WT, GU, WW, NT, F16) && ASTAGES_DEV == ASTAGES;   // weight staging (see sw_on)
     // (A1b) the K-quant gate/up's lean loads (kq_lean_load); a staged K-quant DOWN (Q5_K / Q6_K, K = 512) gathers the same lean words from its slot's windows (sw_q5 / sw_q6)
+#ifdef STRATA_T4_DOWN
+    constexpr bool KLEAN = WT == T_Q5_K || (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K)) || (WT == T_Q2_K || WT == T_Q3_K);
+#else
     constexpr bool KLEAN = (GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K)) || (SWT && !GU && (WT == T_Q5_K || WT == T_Q6_K)) || (WT == T_Q2_K || WT == T_Q3_K);
+#endif
     constexpr int RAW = KLEAN ? kq_lean_words<WT>() : raw_words(WT) > 5 ? raw_words(WT) : 5;   // the raw words of a sub-block: 5, Q5_0's 6
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
     constexpr int NFB = (GU ? GU_ROWS_N : D_ROWS_N) / WR;          // weight-row blocks per tile
@@ -325,7 +329,17 @@
                 ws[buf * WS_FLOATS + ur * 4 + part] = half_at(raw[8]) * (float)(int8_t)(raw[8] >> 16);
                 return;
             }
+#endif
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (defined(STRATA_T4_DOWN) && __CUDA_ARCH__ == 750))
+#if defined(STRATA_T4_DOWN) && __CUDA_ARCH__ == 750
+#ifdef STRATA_T4_DOWN
+            if constexpr (KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#else
+            if constexpr (GU && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#endif
+#else
             if constexpr (scheduled && KLEAN && !F16 && (WT == T_Q4_K || WT == T_Q5_K)) {
+#endif
                 // Each lane owns 16 adjacent bytes. Write both nibbles locally.
                 // The two lanes still publish the original pair of scale/minimum records.
                 const uint32_t h = raw[5], ib = h >> 24;

@@ -1062,7 +1062,7 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // decoded (kq_lean_expand), so a thread holds 6 (Q4_K) / 10 (Q5_K) raw words across a stage instead of load_unit's 10 / 18.
 // The words kq_lean_expand gives are load_unit's: convert<WT> and so the arithmetic are unchanged.
 template <int T> __host__ __device__ constexpr int kq_lean_words() { return T == T_Q4_K ? 6 : 10; }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void kq_unpack_hdr16(uint4 hdr, int ib, uint32_t& w4, uint32_t& w5) {
     w4 = hdr.x;
     const int sh = (ib & 3) << 3;
@@ -1259,6 +1259,27 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
 #endif
 
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+template<int WT> __device__ __forceinline__ void load_q5_aligned(const uint8_t* p,int ib,int uj,uint32_t (&w)[kq_lean_words<WT>()]) {
+    if ((reinterpret_cast<uintptr_t>(p)&15u)==0u) kq_lean_load_al16<WT>(p,ib,uj,w);
+    else kq_lean_load<WT>(p,ib,uj,w);
+}
+#endif
+template<int WT>
+__global__ void __launch_bounds__(512)
+q5_direct_down(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+       const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    constexpr int NT=512, WW=2;
+    constexpr bool GU=false, F16=false, DM16=false, scheduled=false;
+#define kq_lean_load load_q5_aligned
+#define STRATA_T4_DOWN 1
+#include "moe_fused_iq_body.inc"
+#undef STRATA_T4_DOWN
+#undef kq_lean_load
+}
+
+#endif
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -4974,6 +4995,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             if (kqd_down) {   // a K-quant down row is walked in 256-value super-blocks (two a row at K = 512), reading the code sums the gate/up epilogue stored in H's spare bytes
                 const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
                 const bool d16 = g_dm16_want && (g.d_type == T_Q5_K ? d.dm16_q5k : d.dm16_q6k);
+#if !defined(__HIPCC__) && !defined(STRATA_FUSED_GEO_N_EMBD)
+                static const bool direct = [] {
+                    const char* v = std::getenv("STRATA_SM75_Q5_DIRECT");
+                    return v && v[0] == '1' && !v[1];
+                }();
+                if (direct && g.d_type == T_Q5_K && d.t75 && !d16 && ww == 2 &&
+                    GU_ROWS_K == 2048 && D_ROWS_K == 512) {
+                    const auto bytes = smem_bytes(T_Q5_K, 2, host_astages(), 512, false, false);
+                    q5_direct_down<T_Q5_K><<<kk, 512, bytes, s>>>(b, g, tb, (const uint8_t*)ha, src, nullptr, dm);
+                } else
+#endif
                 if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
                 else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s, d16);
                 if (d16) g_dm16_used = true;
